@@ -1,0 +1,46 @@
+# Local Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.cache/
+.env
+.env.*
+
+# Recordings, datasets, model weights and review workspaces
+[Dd]atasets/
+data/
+meta/
+videos/
+outputs/
+*.mp4
+*.avi
+*.mkv
+*.parquet
+*.safetensors
+*.pt
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.lrreview.json
+draft.json
+validation-cache/
+
+# Local builds and generated releases
+.postprocess-build/
+build/
+dist/
+wheelhouse/
+release*/
+*.whl
+*.exe
+*.lnk
+*.zip
+*.zip.sha256
+*.part
+Thumbs.db
+.vscode/
+.idea/

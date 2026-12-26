@@ -1,0 +1,17 @@
+This bundle contains application code and separately packaged third-party software.
+
+The Python Software Foundation's CPython 3.12.10 distribution is in runtime/.
+Its license is included in runtime/LICENSE.txt.
+https://www.python.org/downloads/release/python-31210/
+
+Hugging Face LeRobot 0.7.2 is installed as a wheel under runtime/packages/.
+The LeRobot license is Apache-2.0 and is included with its wheel metadata.
+https://github.com/huggingface/lerobot
+
+Qt for Python, PyAV and its bundled FFmpeg libraries, and the other listed packages
+are distributed as independent files under runtime/packages/. See each wheel's
+.dist-info directory for its metadata, copyright, and available license notices.
+https://www.qt.io/qt-for-python
+https://github.com/PyAV-Org/PyAV
+https://ffmpeg.org/
+https://pytorch.org/
