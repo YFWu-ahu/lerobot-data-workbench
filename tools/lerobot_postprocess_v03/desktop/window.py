@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -48,14 +46,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..edits import EpisodeEdits, Span, kept_spans
+from ..edits import EpisodeEdits, Span, corrected_rows, inherited_label, kept_spans, parse_edits
 from ..lineage import Lineage, read_lineage
-from ..quality import Limits, gaps, scan
+from ..manager import ManagerPassword
+from ..quality import Limits, gap_count, gaps, index_subtasks, missing_subtasks, scan
 from ..returns import write_return
-from ..review import DEFAULT_LABELS, STATES, ReviewStore, validate_library
+from ..review import (
+    DEFAULT_LABELS,
+    STATES,
+    ReviewStore,
+    draft_folder,
+    draft_path,
+    local_snapshot,
+    validate_library,
+)
 from ..source import Episode, SourceDataset
+from .manager_dialog import CorrectionDialog, PasswordDialog
 from .part_dialogs import CheckDialog, LabelLibrary, MergeDialog, SplitDialog
 from .playback import FrameReader
+from .subtask_dialog import SubtaskDialog
 from .widgets import TRACE_COLORS, ActionPlot, CameraView
 
 LOGGER = logging.getLogger(__name__)
@@ -126,13 +135,15 @@ class Workbench(QMainWindow):
         self.reader.failed.connect(self._frame_error)
         self.reader.start()
         self.cameras: list[CameraView] = []
-        self.setWindowTitle("LeRobot 数据工作台  ·  v0.3")
+        self.setWindowTitle("LeRobot 数据工作台  ·  v0.3.2")
         self.setMinimumSize(1000, 590)
         self.resize(1480, 940)
         self.scanning = False
         self.stop_scan = Event()
         self.checks = {}
-        self.filter_issues = set()
+        self.missing: dict[int, list[list[int]]] = {}
+        self.indexed = False
+        self.legacy_labels = False
         self.rows = {}
         self.edit_target = None
         self.full_camera = None
@@ -164,7 +175,7 @@ class Workbench(QMainWindow):
         icon.setPixmap(self.windowIcon().pixmap(31, 31))
         toolbar.addWidget(icon)
         toolbar.addWidget(heading("LeRobot  数据工作台", "title"))
-        toolbar.addWidget(heading("v0.3   │", "muted"))
+        toolbar.addWidget(heading("v0.3.2   │", "muted"))
         self.source_text = heading("打开本地 LeRobot v3 数据集", "sub")
         self.source_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self.source_text, 1)
@@ -172,11 +183,14 @@ class Workbench(QMainWindow):
         self.split_button = button("拆分", self._split_dialog)
         self.merge_button = button("合并", self._merge_dialog)
         self.quality_button = button("质检", self._scan_dialog)
+        self.gap_button = button("查漏标", self._gap_dialog, "soft")
+        self.gap_button.setToolTip("检查所有 Episode 的子任务覆盖情况，支持定位与导出 CSV")
         self.light_button = button("轻量回传", self._light_dialog)
         self.export_button = button("导出训练集", self._export_dialog, "primary")
         for b in (
             self.open_button,
             self.quality_button,
+            self.gap_button,
             self.split_button,
             self.merge_button,
             self.light_button,
@@ -205,7 +219,7 @@ class Workbench(QMainWindow):
         self.progress.setRange(0, 1000)
         self.progress.setFixedWidth(160)
         self.progress.hide()
-        self.cancel_scan = button("停止质检", self.stop_scan.set)
+        self.cancel_scan = button("停止检查", self.stop_scan.set)
         self.cancel_scan.hide()
         self.draft_status = heading("", "accent")
         status.addWidget(self.message, 1)
@@ -255,10 +269,12 @@ class Workbench(QMainWindow):
             ("all", "全部记录"),
             *STATES.items(),
             ("changed", "有草稿编辑"),
+            ("gaps", "子任务漏标"),
             ("qc", "质检提示"),
         ]:
             self.filter.addItem(name, key)
         self.filter.currentIndexChanged.connect(self._filter_episodes)
+        self.filter.activated.connect(self._filter_gaps)
         layout.addWidget(self.filter)
         layout.addWidget(heading("原始    卷内     帧数    审核", "muted"))
         self.episode_list = QListWidget()
@@ -408,6 +424,8 @@ class Workbench(QMainWindow):
         layout.addWidget(self.values)
         header = QHBoxLayout()
         header.addWidget(heading("标注范围"), 1)
+        self.manager_button = button("负责人纠错", self._correct_inherited, "soft")
+        header.addWidget(self.manager_button)
         self.use_current = button("当前帧", lambda: self._set_endpoint("both"))
         self.lock_range = button("区间", self._range_mode)
         for b in (self.use_current, self.lock_range):
@@ -426,7 +444,14 @@ class Workbench(QMainWindow):
             row.addWidget(widget, 1)
         layout.addLayout(row)
         self.range_text = heading("—", "accent")
-        layout.addWidget(self.range_text)
+        row = QHBoxLayout()
+        self.range_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row.addWidget(self.range_text, 1)
+        self.current_missing = button("查漏标", lambda: self._tab(True))
+        self.current_missing.setToolTip("当前 Episode 未标子任务的保留帧数，点击查看区间")
+        self.current_missing.setObjectName("coverage")
+        row.addWidget(self.current_missing)
+        layout.addLayout(row)
         self.label_kind = QComboBox()
         for name, kind in (
             ("子任务", "subtask"),
@@ -451,7 +476,12 @@ class Workbench(QMainWindow):
         self.label_text.setClearButtonEnabled(True)
         self.label_text.textChanged.connect(self._refresh_controls)
         self.label_text.returnPressed.connect(self._add_label)
-        layout.addWidget(self.label_text)
+        row = QHBoxLayout()
+        row.addWidget(self.label_text, 1)
+        self.as_new = button("改为新增", self._new_label_mode)
+        self.as_new.setToolTip("保留目前填写的文字和范围，退出对旧标签的编辑")
+        row.addWidget(self.as_new)
+        layout.addLayout(row)
         row = QHBoxLayout()
         self.label_button = button("添加标签", self._add_label, "primary")
         self.cut_range = button("删除选区", self._delete_selection, "danger")
@@ -546,8 +576,7 @@ class Workbench(QMainWindow):
                 self._status("数据集已打开")
                 self._refresh_controls()
                 return
-            key = hashlib.sha256(os.path.normcase(str(source.root)).encode("utf-8")).hexdigest()[:16]
-            workspace = self.data_dir / "drafts" / key / source.signature[:16]
+            workspace = draft_folder(self.data_dir, source.root, source.signature)
             try:
                 if self.data_dir.is_relative_to(source.root):
                     raise ValueError("应用数据目录必须位于源数据集之外。")
@@ -557,7 +586,7 @@ class Workbench(QMainWindow):
                 if not workspace_lock.tryLock(0):
                     raise ValueError("此数据集已在另一个窗口打开。关闭那个窗口后可以继续编辑。")
                 drafts = ReviewStore(
-                    workspace / "review.sqlite",
+                    draft_path(workspace, migrate=True),
                     source.signature,
                     {index: entry.length for index, entry in source.episodes.items()},
                     source.states,
@@ -573,6 +602,8 @@ class Workbench(QMainWindow):
             self.workspace_lock, self.source, self.drafts = workspace_lock, source, drafts
             self.lineage = lineage
             self.checks = drafts.checks()
+            self.missing.clear()
+            self.indexed = self.legacy_labels = False
             self.episode = self.frame = None
             self.check_view = False
             self.jump_range = None
@@ -654,6 +685,8 @@ class Workbench(QMainWindow):
             matches &= self.drafts.states[i] == mode
         elif mode == "changed":
             matches &= bool(self.drafts.counts.get(i, (0, 0, 0))[2])
+        elif mode == "gaps" and self.indexed:
+            matches &= i in self.missing
         elif mode == "qc":
             matches &= any(
                 not k.startswith("_") and not k.endswith("已知遮罩") for k in self.checks.get(i, {})
@@ -671,7 +704,9 @@ class Workbench(QMainWindow):
         row.setText(f"{original.episode:03}  {i:03}  {length:>4}  {symbol}{edited}")
         row.setToolTip(
             f"原始 Episode {original.episode}   ·   帧 {original.span.start}–{original.span.end - 1}"
-            f"\n卷内 {i}   ·   {STATES[state]}" + ("   ·   有质检提示" if issues else "")
+            f"\n卷内 {i}   ·   {STATES[state]}"
+            + ("   ·   有质检提示" if issues else "")
+            + (f"\n子任务漏标 {len(self.missing[i])} 段" if i in self.missing else "")
         )
         row.setForeground(
             QColor("#f7be78" if state == "flag" or issues else "#61dfbb" if state == "done" else "#d4e0ef")
@@ -770,7 +805,9 @@ class Workbench(QMainWindow):
             QColor(TRACE_COLORS[row % len(TRACE_COLORS)] if enabled else "#728499")
         )
 
-    def _select_episode(self, item: QListWidgetItem | None, _previous=None, *, frame: int = 0) -> None:
+    def _select_episode(
+        self, item: QListWidgetItem | None, _previous=None, *, frame: int = 0, gap_end: int | None = None
+    ) -> None:
         if self.opening or not self.source or item is None:
             return
         index, source = item.data(DATA_ROLE), self.source
@@ -817,7 +854,10 @@ class Workbench(QMainWindow):
                     widget.setRange(0, self.episode.length - 1)
                     widget.setValue(frame)
             self._read_edits()
-            self.seek(frame)
+            if gap_end is None:
+                self.seek(frame)
+            else:
+                self._locate_gap(frame, gap_end)
 
         def failed(error: Exception) -> None:
             if request == self.episode_request:
@@ -1040,6 +1080,18 @@ class Workbench(QMainWindow):
         self.split_button.setEnabled(ready and active)
         self.merge_button.setEnabled(ready)
         self.quality_button.setEnabled(ready and active)
+        self.gap_button.setEnabled(ready and active)
+        protected = self.lineage is not None and not self.lineage.review_part
+        self.manager_button.setEnabled(bool(ready and editable and protected))
+        self.manager_button.setToolTip(
+            "验证本机管理密码后可修订、移除或恢复原有标签。"
+            if protected
+            else "普通分卷保护原标注。请在完整合并集打开负责人纠错。"
+        )
+        self.as_new.setVisible(self.edit_target is not None)
+        self.as_new.setEnabled(editable)
+        self.current_missing.setEnabled(have)
+        self.current_missing.setVisible(have)
         self.export_button.setEnabled(ready and active)
         self.light_button.setVisible(bool(self.source and self.source.provenance.get("distribution")))
         self.light_button.setEnabled(ready)
@@ -1134,9 +1186,29 @@ class Workbench(QMainWindow):
         self.task_text.setToolTip(task)
         self.label_text.setPlaceholderText("输入标签或使用预设")
         self._kind_hint()
-        self.plot.labels = [dict(x, edit=None) for x in self.labels] + [
-            dict(x.json(), edit=j) for j, x in enumerate(self.edits.labels)
-        ]
+        self.plot.labels = [
+            dict(x, edit=None) for x in corrected_rows(self.labels, self.edits.corrections)
+        ] + [dict(x.json(), edit=j) for j, x in enumerate(self.edits.labels)]
+        missing = gaps(self.episode.length, self.labels, self.edits)
+        if missing:
+            self.missing[i] = missing
+        else:
+            self.missing.pop(i, None)
+        count = sum(b - a for a, b in missing)
+        kept = self.episode.length - sum(c.length for c in self.edits.cuts)
+        legacy = self.source.legacy_subtasks and any(
+            r["kind"] == "subtask" and r["text"] in self.source.tasks.values() for r in self.labels
+        )
+        self.current_missing.setText(
+            "全删" if not kept else f"漏标 {count:,} 帧" if count else "旧标待核" if legacy else "已全标"
+        )
+        self.current_missing.setToolTip(
+            "旧版可能自动填充了主任务。请用原始数据集和草稿重新拆分。"
+            if legacy
+            else "当前 Episode 未标子任务的保留帧数，点击查看区间"
+        )
+        self.current_missing.setStyleSheet("color: #ffca83" if count or legacy else "color: #72e4c5")
+        self._update_row(i)
         self._tab(self.check_view)
         self._redraw_edits()
 
@@ -1148,14 +1220,15 @@ class Workbench(QMainWindow):
         if not self.episode:
             return
         if checks:
+            for a, b in self.missing.get(self.episode.index, []):
+                self._new_item(f"{a}–{b - 1}   子任务漏标  ·  {b - a} 帧", Span(a, b), color="#ffca83")
+                self.edit_list.item(self.edit_list.count() - 1).setData(DATA_ROLE + 2, True)
             report = self.checks.get(self.episode.index, {})
             for title, spans in report.items():
                 if title.startswith("_"):
                     continue
                 for a, b in spans:
                     self._new_item(f"{a}–{b - 1}   {title}", Span(a, b), color="#f6bf79")
-            for a, b in gaps(self.episode.length, self.labels, self.edits):
-                self._new_item(f"{a}–{b - 1}   未标子任务（可选）", Span(a, b), color="#9db2c8")
             if self.episode.index not in self.checks:
                 self._new_item("点顶部「质检」扫描视频和动作", Span(0, 1))
             if not self.edit_list.count():
@@ -1167,9 +1240,9 @@ class Workbench(QMainWindow):
                 )
             for j, cut in enumerate(self.edits.cuts):
                 self._new_item(f"{cut.start}–{cut.end - 1}   删除", cut, ("cuts", j), "#ff97a2")
-            for label in sorted(self.plot.labels, key=lambda l: (l["edit"] is None, l["start"])):
+            for label in sorted(self.plot.labels, key=lambda row: (row["edit"] is None, row["start"])):
                 j = label["edit"]
-                prefix = "原有 " if j is None else ""
+                prefix = "已纠正 " if label.get("corrected") else "原有 " if j is None else ""
                 a, b = label["start"], label["end"]
                 text = f"{prefix}{a}–{b - 1}   {LABEL_NAMES[label['kind']]}   {label['text']}"
                 self._new_item(
@@ -1185,7 +1258,9 @@ class Workbench(QMainWindow):
             return
         a, b = item.data(DATA_ROLE + 1)
         edit = item.data(DATA_ROLE)
-        if edit and edit[0] == "labels":
+        if item.data(DATA_ROLE + 2):
+            self._locate_gap(a, b)
+        elif edit and edit[0] == "labels":
             self._edit_label(edit[1])
         elif edit and edit[0] == "task":
             self.label_kind.setCurrentIndex(self.label_kind.findData("task"))
@@ -1210,6 +1285,12 @@ class Workbench(QMainWindow):
         self.edit_target = j
         self.label_text.setText(label.text)
         self._kind_hint()
+
+    def _new_label_mode(self) -> None:
+        self.edit_target = None
+        self._kind_hint()
+        self._refresh_controls()
+        self.label_text.setFocus()
 
     def _reset_target(self) -> None:
         self.edit_target = None
@@ -1250,15 +1331,60 @@ class Workbench(QMainWindow):
             "note": "质检备注仅供审核，不写入训练指令。",
         }
         self.help_line.setText(
-            "正在编辑现有标签，按 Esc 取消。" if self.edit_target is not None else hints[kind]
+            "更新会替换旧标签。可点「改为新增」保留旧段。" if self.edit_target is not None else hints[kind]
         )
 
-    def _save_edits(self, edits: dict, message: str, status: str | None = None) -> bool:
+    def _manager_auth(self) -> bool:
+        if not self.manager_button.isEnabled():
+            return False
+        try:
+            dialog = PasswordDialog(self, ManagerPassword(self.data_dir))
+            result = dialog.exec()
+            dialog.deleteLater()
+            return result == QDialog.DialogCode.Accepted
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._notice("管理密码验证失败", error)
+            return False
+
+    def _correct_inherited(self) -> None:
+        if not self.manager_button.isEnabled() or not self._ready_to_write():
+            return
+        originals = [label for row in self.labels if (label := inherited_label(row)) is not None]
+        if not originals:
+            QMessageBox.information(
+                self,
+                "当前条没有可纠正的原标签",
+                "在「编辑」列表里可以直接修改本机草稿。已导出或合并的原有子任务、质检备注和普通语言事件可在此纠错。",
+            )
+            return
+        if not self._manager_auth():
+            return
+        dialog = CorrectionDialog(self, originals)
+        dialog.exec()
+        dialog.deleteLater()
+        self._status("负责人纠错已上锁。已保存的修改可撤销，导出新数据集后生效。")
+
+    def _save_edits(
+        self, edits: dict, message: str, status: str | None = None, *, manager: bool = False
+    ) -> bool:
         if not self._editable():
             return False
         i = self.episode.index
         try:
-            self.drafts.write(i, edits, status)
+            if manager and self.lineage.review_part:
+                raise ValueError("请在完整数据集中纠错。")
+            if not manager:
+                updated = parse_edits(edits, self.episode.length)
+                inherited = corrected_rows(self.labels, self.edits.corrections)
+                for label in set(updated.labels).difference(self.edits.labels):
+                    if label.kind == "subtask" and any(
+                        row["kind"] == "subtask" and label.span.intersects(Span(row["start"], row["end"]))
+                        for row in inherited
+                    ):
+                        raise ValueError(
+                            "与受保护的原标签重叠。请在空白处添加，或由负责人在完整数据集中纠错。"
+                        )
+            self.drafts.write(i, edits, status, manager=manager)
         except (ValueError, OSError, sqlite3.Error) as exc:
             self._notice("无法保存草稿", exc)
             return False
@@ -1268,7 +1394,6 @@ class Workbench(QMainWindow):
     def _changed(self, message: str) -> None:
         self._reset_target()
         self._read_edits()
-        self._update_row(self.episode.index)
         self._update_draft_status()
         self._status(message)
         for camera, key in zip(self.cameras, self.source.camera_keys, strict=True):
@@ -1297,7 +1422,10 @@ class Workbench(QMainWindow):
     def _history(self, redo: bool) -> None:
         if self._editable():
             try:
-                self.drafts.move(self.episode.index, redo)
+                protected = self.drafts.protected_move(self.episode.index, redo)
+                if protected and not self._manager_auth():
+                    return
+                self.drafts.move(self.episode.index, redo, manager=protected)
                 self._changed("已重做" if redo else "已撤销")
             except (ValueError, sqlite3.Error) as exc:
                 self._notice("草稿历史", exc)
@@ -1346,7 +1474,8 @@ class Workbench(QMainWindow):
             self._status("该范围将全部删除，请先恢复帧。")
             return False
         if kind == "event" and any(
-            x.get("style") == "interjection" and x["start"] == span.start for x in self.labels
+            x.get("style") == "interjection" and x["start"] == span.start
+            for x in corrected_rows(self.labels, self.edits.corrections)
         ):
             self._status("此帧已有原始语言干预事件，不能覆盖。")
             return False
@@ -1387,6 +1516,130 @@ class Workbench(QMainWindow):
             else:
                 edits[key].pop(i)
             self._save_edits(edits, "已移除草稿编辑")
+
+    def _locate_gap(self, a: int, b: int) -> None:
+        self._reset_target()
+        self.label_kind.setCurrentIndex(self.label_kind.findData("subtask"))
+        self._select_range(a, b)
+        self._status(f"已选中第 {a}–{b} 帧，可直接补标子任务。")
+
+    def _with_subtasks(self, then: Callable[[], None]) -> None:
+        if self.indexed:
+            then()
+            return
+        if not self.gap_button.isEnabled():
+            return
+        source = self.source
+        self.scanning = True
+        self.stop_scan.clear()
+        self.cancel_scan.show()
+        self.progress.setValue(0)
+        self.progress.show()
+        self._refresh_controls()
+
+        def finish() -> None:
+            self.scanning = False
+            self.cancel_scan.hide()
+            self.progress.hide()
+            self._refresh_controls()
+
+        def failed(error: Exception) -> None:
+            finish()
+            if self.filter.currentData() == "gaps" and not self.indexed:
+                self.filter.setCurrentIndex(0)
+            if isinstance(error, InterruptedError):
+                self._status("已停止子任务检查。")
+            else:
+                self._notice("子任务检查失败", error)
+
+        def ready(index: dict) -> None:
+            try:
+                # The user may have edited a draft while the worker read the source.
+                self.missing = missing_subtasks(source, index, self.drafts.snapshot())
+                tasks = set(source.tasks.values())
+                self.legacy_labels = bool(
+                    source.legacy_subtasks
+                    and any(row["text"] in tasks for labels in index.values() for row in labels)
+                )
+            except (ValueError, sqlite3.Error) as error:
+                failed(error)
+                return
+            self.indexed = True
+            for i in self.rows:
+                self._update_row(i)
+            finish()
+            self._status(self._coverage_summary())
+            then()
+
+        self._submit(lambda: index_subtasks(source, self.stop_scan, self.export_progress.emit), ready, failed)
+
+    def _coverage_summary(self) -> str:
+        total = self.source.info["total_frames"] - self.drafts.removed
+        missing = gap_count(self.missing)
+        if not total:
+            return "没有待导出的帧"
+        if self.legacy_labels:
+            return f"已识别 {missing:,} 帧漏标。旧版可能有自动填充，请用原始草稿核对。"
+        return (
+            f"子任务已标 {total - missing:,} / {total:,} 帧   ·   {len(self.missing)} 条漏标 {missing:,} 帧"
+            if missing
+            else f"子任务已覆盖全部 {total:,} 帧"
+        )
+
+    def _filter_gaps(self, *_args) -> None:
+        if self.filter.currentData() == "gaps":
+            if not self.indexed and not self.gap_button.isEnabled():
+                self.filter.setCurrentIndex(0)
+                return
+            self._with_subtasks(self._select_missing)
+
+    def _select_missing(self) -> None:
+        if self.filter.currentData() == "gaps":
+            self._first_search()
+            self._tab(True)
+            self._status(self._coverage_summary())
+
+    def _gap_dialog(self) -> None:
+        if self.gap_button.isEnabled():
+            if self.playing:
+                self.pause()
+            self._with_subtasks(self._show_gaps)
+
+    def _show_gaps(self) -> None:
+        if self.playing:
+            self.pause()
+        dialog = SubtaskDialog(
+            self,
+            self.missing,
+            self.lineage,
+            self.source.fps,
+            self.source.info["total_frames"] - self.drafts.removed,
+            self.legacy_labels,
+        )
+        choice = dialog.exec()
+        filter_only = dialog.filter_only
+        row = dialog.table.currentIndex().row()
+        target = dialog.model.ranges[row] if row >= 0 else None
+        dialog.deleteLater()
+        if choice != QDialog.DialogCode.Accepted or not self._ready_to_write():
+            return
+        self.search.clear()
+        if filter_only:
+            self.filter.setCurrentIndex(self.filter.findData("gaps"))
+            self._select_missing()
+            return
+        if target is None:
+            return
+        i, a, b = target
+        self.filter.setCurrentIndex(0)
+        with QSignalBlocker(self.episode_list):
+            self.episode_list.setCurrentItem(self.rows[i])
+            self.episode_list.scrollToItem(self.rows[i])
+        self._tab(True)
+        if self.episode and self.episode.index == i:
+            self._locate_gap(a, b - 1)
+        else:
+            self._select_episode(self.rows[i], frame=a, gap_end=b - 1)
 
     def _scan_dialog(self) -> None:
         if not self.quality_button.isEnabled():
@@ -1457,6 +1710,20 @@ class Workbench(QMainWindow):
         self.pause()
         if not self._ready_to_write():
             return
+        if not self.indexed:
+            self._with_subtasks(self._light_dialog)
+            return
+        if self.missing or self.legacy_labels:
+            answer = QMessageBox.question(
+                self,
+                "子任务检查",
+                self._coverage_summary() + "\n保留当前标注并继续回传？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._show_gaps()
+                return
         destination = Path(self._destination()) / (self._name("-review") + ".lrreview.json")
         filename = QFileDialog.getSaveFileName(
             self, "另存轻量回传文件", str(destination), "轻量回传 (*.lrreview.json)"
@@ -1555,18 +1822,69 @@ class Workbench(QMainWindow):
         if not self.merge_button.isEnabled():
             return
 
-        def work() -> dict:
-            from ..partition import merge_dataset
-
+        def inspect() -> tuple[list[SourceDataset], dict[str, dict]]:
             parts = [SourceDataset(path, path.name) for path in paths]
-            return merge_dataset(parts, folder, name, self.export_progress.emit, allow_partial=allow_partial)
+            drafts = {}
+            for part in parts:
+                snapshot = local_snapshot(self.data_dir, part.root, part.signature, part.states)
+                if snapshot:
+                    drafts[part.signature] = snapshot
+            return parts, drafts
 
-        self._start_write(folder, "正在核对分卷来源和顺序…", "合并失败", work, self._export_ready)
+        def choose(result: tuple[list[SourceDataset], dict[str, dict]]) -> None:
+            parts, drafts = result
+            if drafts:
+                prompt = QMessageBox(self)
+                prompt.setWindowTitle("合并前核对本机草稿")
+                prompt.setTextFormat(Qt.TextFormat.PlainText)
+                prompt.setText(f"{len(drafts)} 份分卷有本机草稿。仅合并文件会忽略这些修改。")
+                details = []
+                for part in parts:
+                    if (draft := drafts.get(part.signature)) is not None:
+                        rows = list(draft["episodes"].values())
+                        labels = sum(len(p.get("labels", [])) + bool(p.get("task")) for p in rows)
+                        cuts = sum(s["end"] - s["start"] for p in rows for s in p.get("cuts", []))
+                        details.append(
+                            f"{part.root.name}\n草稿 v{draft['revision']}    ·    {labels} 个标签    ·    待删 {cuts} 帧"
+                        )
+                prompt.setInformativeText("\n\n".join(details[:4]) + "\n\n合并只生成新目录，原文件保持不变。")
+                if len(details) > 4:
+                    prompt.setDetailedText("\n".join(details))
+                include = prompt.addButton("带入本机草稿", QMessageBox.ButtonRole.AcceptRole)
+                files = prompt.addButton("仅合并文件", QMessageBox.ButtonRole.ActionRole)
+                cancel = prompt.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                prompt.setDefaultButton(include)
+                prompt.setEscapeButton(cancel)
+                prompt.exec()
+                if prompt.clickedButton() == files:
+                    drafts = {}
+                elif prompt.clickedButton() != include:
+                    self._status("已取消合并，未写入文件。")
+                    return
+
+            def work() -> dict:
+                from ..partition import merge_dataset
+
+                return merge_dataset(
+                    parts,
+                    folder,
+                    name,
+                    self.export_progress.emit,
+                    allow_partial=allow_partial,
+                    local_drafts=drafts,
+                )
+
+            self._start_write(folder, "正在合并分卷…", "合并失败", work, self._export_ready)
+
+        self._start_write(folder, "正在核对分卷来源与本机草稿…", "合并失败", inspect, choose)
 
     def _export_dialog(self) -> None:
         if not self.export_button.isEnabled() or not self._ready_to_write():
             return
         self.pause()
+        if not self.indexed:
+            self._with_subtasks(self._export_dialog)
+            return
         dialog = QDialog(self)
         review = self.lineage.review_part
         dialog.setWindowTitle("导出标注结果" if review else "导出训练集")
@@ -1595,6 +1913,12 @@ class Workbench(QMainWindow):
                 "accent",
             )
         )
+        coverage = heading(self._coverage_summary(), "accent")
+        layout.addWidget(coverage)
+        if self.missing or self.legacy_labels:
+            coverage.setStyleSheet("color: #ffca83")
+            inspect = button("返回查看漏标区间", lambda: dialog.done(2))
+            layout.addWidget(inspect)
         description = (
             "把导出的分卷文件夹交给合并人。标签和原始顺序都记录在里面。"
             if review
@@ -1606,13 +1930,18 @@ class Workbench(QMainWindow):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始导出")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
+            "保留空白并导出" if self.missing else "开始导出"
+        )
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         name.selectAll()
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        choice = dialog.exec()
+        if choice == 2:
+            self._show_gaps()
+        elif choice == QDialog.DialogCode.Accepted:
             self.begin_export(Path(folder.text()), name.text().strip())
 
     def begin_export(self, folder: Path, name: str) -> None:
@@ -1688,7 +2017,10 @@ class Workbench(QMainWindow):
         layout.addWidget(heading("请分发完整文件夹。轻量回收前保留原数据集与当前草稿。", "muted"))
         listing = QListWidget()
         for part in result["parts"]:
-            listing.addItem(f"{part['folder']}  ·  episode {part['episode_start']}–{part['episode_end']}")
+            listing.addItem(
+                f"{part['folder']}  ·  episode {part['episode_start']}–{part['episode_end']}"
+                f"  ·  子任务未标 {part['unlabeled_frames']:,} 帧"
+            )
         layout.addWidget(listing)
         buttons = QHBoxLayout()
         buttons.addWidget(
@@ -1705,6 +2037,12 @@ class Workbench(QMainWindow):
         dialog.setMinimumWidth(530)
         layout = QVBoxLayout(dialog)
         layout.addWidget(heading(f"{result['episodes']} 条 episode  ·  {result['frames']:,} 帧"))
+        if result.get("unlabeled_frames"):
+            warning = heading(
+                f"子任务未标 {result['unlabeled_frames']:,} 帧，已保留空白。打开结果点「查漏标」可定位。"
+            )
+            warning.setStyleSheet("color: #ffca83")
+            layout.addWidget(warning)
         if result.get("revision") is not None:
             layout.addWidget(heading(f"已写入草稿版本 {result['revision']}   ·   原始数据保持只读", "accent"))
         arguments = f'--dataset.repo_id="{result["repo_id"]}"\n--dataset.root="{result["root"]}"'

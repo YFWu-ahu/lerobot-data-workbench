@@ -42,10 +42,11 @@ from .edits import (
     EpisodeEdits,
     Label,
     Span,
+    check_corrections,
     kept_spans,
     parse_edits,
-    persistent_timeline,
     rebase_language,
+    subtask_runs,
 )
 from .lineage import Lineage, OriginalClip, read_lineage
 from .media import export_video, read_frames
@@ -80,6 +81,12 @@ def planned_clips(source: SourceDataset, snapshot: dict, lineage: Lineage) -> It
         episode = source.episodes[index]
         raw = snapshot["episodes"].get(str(index), {})
         edits = parse_edits(raw, episode.length)
+        if edits.corrections:
+            if source.provenance.get("lineage", {}).get("review_part") or source.provenance.get(
+                "distribution"
+            ):
+                raise ValueError("分卷不允许直接修订原标签，请在完整数据集中进行负责人纠错。")
+            check_corrections(source.existing_labels(index), edits)
         for span in kept_spans(episode.length, edits.cuts):
             state = snapshot.get("states", source.states).get(str(index), "pending")
             yield Clip(source, episode, span, edits, original.slice(span), status=state)
@@ -196,19 +203,22 @@ def edited_table(clip: Clip, language: bool, tasks: dict[str, int]) -> tuple[pa.
         table, "task_index", pa.array([tasks[t] for t in clip_tasks], type=table["task_index"].type)
     )
     if language:
-        if clip.whole and not any(label.kind != "note" for label in clip.edits.labels):
+        if (
+            clip.whole
+            and not any(label.kind != "note" for label in clip.edits.labels)
+            and not any(c.original.kind != "note" for c in clip.edits.corrections)
+        ):
             persistent, events = _column(table, PERSISTENT), _column(table, EVENTS)
         else:
-            timeline, events = rebase_language(
-                persistent_timeline(_column(original, PERSISTENT)),
+            persistent, events = rebase_language(
+                _column(original, PERSISTENT),
                 _column(original, EVENTS),
                 original["timestamp"].to_pylist(),
-                [clip.edits.task or source.tasks[key] for key in original["task_index"].to_pylist()],
                 clip.span,
                 source.fps,
                 clip.edits.labels,
+                clip.edits.corrections,
             )
-            persistent = [timeline] * clip.length
         table = _replace(table, PERSISTENT, _language_array(persistent, PERSISTENT))
         table = _replace(table, EVENTS, _language_array(events, EVENTS))
     frames = np.arange(clip.length)
@@ -317,9 +327,10 @@ def _tabular_shards(
     language: bool,
     progress: Progress,
     task_ids: dict[str, int],
-) -> tuple[list[dict], list[dict]]:
+) -> tuple[list[dict], list[dict], int]:
     metadata: list[dict] = [{} for _ in clips]
     statistics: list[dict] = [{} for _ in clips]
+    labeled_frames = 0
     done = 0
     # The dataset reader concatenates Parquet shards by filename, so write them in episode order.
     runs = groupby(clips, key=lambda clip: clip.episode.data_path)
@@ -337,6 +348,13 @@ def _tabular_shards(
                 )
                 # All frames in a clip occupy one row group, as in the native v3 writer.
                 table = table.select(first.column_names)
+                if language:
+                    labeled_frames += sum(
+                        interval.length
+                        for interval, _ in subtask_runs(
+                            table[PERSISTENT].to_pylist(), table["timestamp"].to_pylist()
+                        )
+                    )
                 writer.write_table(table, row_group_size=clip.length)
                 stats = _episode_stats(source, root, clip, table, videos[clip.index])
                 statistics[clip.index] = stats
@@ -367,7 +385,7 @@ def _tabular_shards(
                 metadata[clip.index] = row
                 done += 1
                 progress(0.69 + 0.23 * done / len(clips), f"写入动作、标签与统计 {done}/{len(clips)}")
-    return metadata, statistics
+    return metadata, statistics, labeled_frames
 
 
 def _review_labels(sources: Sequence[SourceDataset], clips: list[Clip]) -> list[dict]:
@@ -379,9 +397,11 @@ def _review_labels(sources: Sequence[SourceDataset], clips: list[Clip]) -> list[
             )
     output = []
     for clip in clips:
-        labels = [*by_episode.get((clip.source, clip.episode.index), []), *clip.edits.labels]
+        changes = {c.original: c.replacement for c in clip.edits.corrections}
+        notes = by_episode.get((clip.source, clip.episode.index), [])
+        labels = [changes.get(note, note) for note in notes] + list(clip.edits.labels)
         for label in labels:
-            if label.kind == "note" and label.span.intersects(clip.span):
+            if label is not None and label.kind == "note" and label.span.intersects(clip.span):
                 span = label.span.intersection(clip.span)
                 output.append(
                     {
@@ -437,6 +457,9 @@ def _write_metadata(
     write_stats(aggregate_stats(statistics) if statistics else {}, folder)
     source_slots = {part: i for i, part in enumerate(sources)}
     provenance = {
+        "postprocess_version": "0.3.2",
+        "subtask_encoding": "per_sample",
+        "legacy_subtasks": any(part.legacy_subtasks for part in sources),
         "source_repo_id": source.repo_id,
         "source_fingerprint": source.signature,
         "draft_revision": revision,
@@ -475,7 +498,7 @@ def _write_metadata(
 def _verify_export(source: SourceDataset, root: Path, repo_id: str, clips: list[Clip]) -> None:
     indices = {0, len(clips) - 1}
     for index, clip in enumerate(clips):
-        if not clip.whole or clip.edits.labels:
+        if not clip.whole or clip.edits.labels or clip.edits.corrections:
             indices.add(index)
             if (
                 index + 1 < len(clips)
@@ -576,7 +599,9 @@ def materialize(
     repo_id = f"{owner.split('/')[0]}/{name}" if "/" in owner else name
     with staged_output(export_root, name, sources) as (staging, target):
         videos = _video_shards(source, staging, clips, progress)
-        metadata, statistics = _tabular_shards(source, staging, clips, videos, language, progress, task_ids)
+        metadata, statistics, labeled_frames = _tabular_shards(
+            source, staging, clips, videos, language, progress, task_ids
+        )
         _write_metadata(
             sources,
             staging,
@@ -602,4 +627,5 @@ def materialize(
         "removed": input_frames - info["total_frames"],
         "revision": revision,
         "language": language,
+        "unlabeled_frames": info["total_frames"] - labeled_frames,
     }

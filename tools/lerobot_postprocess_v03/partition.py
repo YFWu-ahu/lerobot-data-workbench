@@ -51,6 +51,7 @@ def split_dataset(
                     "episode_end": indices[-1],
                     "episodes": out["episodes"],
                     "frames": out["frames"],
+                    "unlabeled_frames": out["unlabeled_frames"],
                 }
             )
         (staging / "split-index.json").write_text(
@@ -71,6 +72,7 @@ def split_dataset(
         "parts": index,
         "episodes": sum(part["episodes"] for part in index),
         "frames": sum(part["frames"] for part in index),
+        "unlabeled_frames": sum(part["unlabeled_frames"] for part in index),
     }
 
 
@@ -106,6 +108,7 @@ def merge_dataset(
     progress: Progress,
     *,
     allow_partial: bool = False,
+    local_drafts: dict[str, dict] | None = None,
 ) -> dict:
     if len(parts) < 2:
         raise ValueError("请至少选择两份要合并的数据集。")
@@ -125,7 +128,15 @@ def merge_dataset(
         )
     ordered_parts = [part for part, _ in opened]
     _check_formats(ordered_parts)
-    clips = [clip for part, lineage in opened for clip in planned_clips(part, {"episodes": {}}, lineage)]
+    clips = []
+    selected = local_drafts or {}
+    if set(selected).difference(part.signature for part in ordered_parts):
+        raise ValueError("本机草稿所属的分卷不在本次合并列表中。")
+    for part, lineage in opened:
+        snapshot = selected.get(part.signature)
+        if snapshot is not None and snapshot.get("source") != part.signature:
+            raise ValueError(f"{part.root.name} 的本机草稿与分卷指纹不匹配。")
+        clips.extend(planned_clips(part, snapshot or {"episodes": {}}, lineage))
     if not clips:
         raise ValueError("收到的分卷没有保留帧，无法合并成训练集。")
     sequence = schedule(sorted(clips, key=lambda clip: origin.position(clip.original).start))

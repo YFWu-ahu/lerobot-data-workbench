@@ -5,10 +5,10 @@ using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("LeRobot 数据工作台 v0.3")]
+[assembly: AssemblyTitle("LeRobot 数据工作台 v0.3.2")]
 [assembly: AssemblyProduct("LeRobot Postprocess")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyVersion("0.3.2.0")]
+[assembly: AssemblyFileVersion("0.3.2.0")]
 
 internal static class Launcher
 {

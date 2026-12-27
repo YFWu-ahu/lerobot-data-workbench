@@ -24,7 +24,9 @@ def main() -> int:
     parser.add_argument("--app-data", type=Path)
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
+    # Share the v0.3 draft directory and lock so existing manual work survives this patch.
     app.setApplicationName("LeRobotPostprocess-v0.3")
+    app.setApplicationVersion("0.3.2")
     app.setOrganizationName("LeRobot")
     app.setStyle("Fusion")
     assets = Path(__file__).parent

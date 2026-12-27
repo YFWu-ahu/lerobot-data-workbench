@@ -41,6 +41,8 @@ def write_return(source: SourceDataset, snapshot: dict, path: Path) -> None:
     dist = source.provenance.get("distribution")
     if not dist:
         raise ValueError("请从 v0.3 的原始分发卷进行轻量回传。")
+    if any(payload.get("corrections") for payload in snapshot["episodes"].values()):
+        raise ValueError("分卷回传不能携带负责人纠错记录。")
     data = {
         "format": FORMAT,
         "lineage": read_lineage(source).json(),
@@ -96,6 +98,8 @@ def inspect_receipt(path: Path) -> Receipt:
             if key not in states:
                 raise ValueError("回传包含未分配的 episode。")
             edits = parse_edits(value, lengths[int(key)])
+            if edits.corrections:
+                raise ValueError("回传包含未经授权的原标签纠错。")
             frames -= sum(c.length for c in edits.cuts)
     elif json.loads((path / "meta/info.json").read_text(encoding="utf-8"))["total_frames"] != frames:
         raise ValueError("分卷帧数和来源记录不符。")
@@ -150,7 +154,9 @@ def _overlay(base: EpisodeEdits, edits: EpisodeEdits, start: int) -> EpisodeEdit
                         remaining.append(Label(Span(a, b), old.kind, old.text))
             labels = remaining
         labels.append(Label(span, label.kind, label.text))
-    return EpisodeEdits(tuple(shift(c) for c in edits.cuts), tuple(labels), edits.task or base.task)
+    return EpisodeEdits(
+        tuple(shift(c) for c in edits.cuts), tuple(labels), edits.task or base.task, base.corrections
+    )
 
 
 def restore_returns(

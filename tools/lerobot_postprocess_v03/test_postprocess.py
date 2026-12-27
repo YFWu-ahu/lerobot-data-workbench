@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from lerobot.datasets import LeRobotDataset
 from lerobot.datasets.io_utils import write_tasks
 from lerobot.datasets.language import language_feature_info
+from lerobot.datasets.language_render import active_at
 from lerobot.datasets.utils import DEFAULT_DATA_PATH, DEFAULT_VIDEO_PATH
 from lerobot.utils.constants import DEFAULT_FEATURES
 
@@ -148,6 +149,40 @@ def _fixture(root: Path, episode_count: int = 2) -> None:
 
 
 class PostprocessTest(unittest.TestCase):
+    def test_partial_subtask_survives_split_reedit_and_reverse_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _fixture(base / "source")
+            source = SourceDataset(base / "source", "fixture")
+            label = {"start": 1, "end": 2, "kind": "subtask", "text": "fixture"}
+            draft = {"source": source.signature, "revision": 1, "episodes": {"0": {"labels": [label]}}}
+
+            def quiet(_fraction: float, _message: str) -> None:
+                pass
+
+            out = split_dataset(source, draft, [(0,), (1,)], base, "split", quiet)
+            self.assertEqual([r["unlabeled_frames"] for r in out["parts"]], [3, 0])
+            a, b = [SourceDataset(Path(out["root"]) / row["folder"], row["folder"]) for row in out["parts"]]
+            self.assertEqual(a.subtasks(0), [label])
+            extra = {"start": 3, "end": 4, "kind": "subtask", "text": "finish"}
+            review = {"source": a.signature, "revision": 1, "episodes": {"0": {"labels": [extra]}}}
+            revised = export_dataset(a, review, base, "reviewed", quiet)
+            returned = SourceDataset(Path(revised["root"]), "reviewed")
+            result = merge_dataset([b, returned], base, "merged", quiet)
+            merged = SourceDataset(Path(result["root"]), "merged")
+            self.assertEqual(result["unlabeled_frames"], 2)
+            self.assertEqual(merged.tasks, source.tasks)
+            self.assertEqual(merged.subtasks(0), [label, extra])
+            self.assertEqual(merged.existing_labels(1), source.existing_labels(1))
+            tab = merged.table(0)
+            for frame, text in enumerate([None, "fixture", None, "finish"]):
+                rows = tab[PERSISTENT][frame].as_py()
+                active = active_at(tab["timestamp"][frame].as_py(), persistent=rows, style="subtask")
+                self.assertEqual(active["content"] if active else None, text)
+                if text is None:
+                    self.assertEqual(rows, [])
+            source.verify_unchanged()
+
     def test_stale_draft_and_merged_cuts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = DraftStore(Path(tmp) / "draft.json", "fixture", {0: 9})
@@ -189,8 +224,12 @@ class PostprocessTest(unittest.TestCase):
             self.assertEqual(derived.table(2)[EVENTS].to_pylist(), source.table(1)[EVENTS].to_pylist())
             self.assertEqual(
                 [row["content"] for row in derived.table(1)[PERSISTENT][0].as_py()],
-                ["New subtask", "fixture"],
+                ["New subtask"],
             )
+            self.assertEqual(derived.table(1)[PERSISTENT][1].as_py(), [])
+            self.assertEqual(derived.existing_labels(1)[0]["end"], 1)
+            self.assertEqual(derived.tasks, source.tasks)
+            self.assertEqual(result["unlabeled_frames"], 2)
             self.assertEqual(derived.table(1)[EVENTS][1].as_py()[0]["content"], "New event")
             self.assertEqual(derived.review_labels, [{"episode": 1, "start": 0, "end": 2, "text": "Review"}])
             dataset = LeRobotDataset(

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 from .edits import EpisodeEdits, parse_edits
 
@@ -47,6 +51,57 @@ def write_new_json(path: Path, data: object) -> None:
     payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
     with path.open("x", encoding="utf-8") as stream:
         stream.write(payload)
+
+
+def draft_folder(data_dir: Path, root: Path, signature: str) -> Path:
+    key = hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()[:16]
+    return data_dir / "drafts" / key / signature[:16]
+
+
+def draft_path(folder: Path, *, migrate: bool = False) -> Path:
+    """Fork once so v0.3.1 cannot silently discard new correction records."""
+    current = folder / "review-v032.sqlite"
+    old = folder / "review.sqlite"
+    if current.exists() or not old.is_file():
+        return current
+    if not migrate:
+        return old
+    # Caller holds editor.lock. SQLite backup includes committed transactions from the WAL.
+    staging = folder / f".upgrade-{uuid4().hex}.sqlite"
+    try:
+        with (
+            closing(sqlite3.connect(old.as_uri() + "?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(staging)) as dest,
+        ):
+            src.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")
+            if dest.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("旧草稿校验失败，未更改原工作区。")
+        staging.rename(current)
+    finally:
+        staging.unlink(missing_ok=True)
+    return current
+
+
+def local_snapshot(data_dir: Path, root: Path, signature: str, states: dict[str, str]) -> dict | None:
+    """Read a consistent, committed snapshot of an exact local part version for opt-in merging."""
+    path = draft_path(draft_folder(data_dir, root, signature))
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        db.execute("BEGIN")
+        stored, rev = db.execute("SELECT source,rev FROM meta WHERE id=1").fetchone()
+        if stored != signature:
+            raise ValueError(f"{root.name} 的本机草稿与数据集版本不匹配。")
+        current = dict(states)
+        edits = {}
+        for ep, raw, state, edited in db.execute("SELECT ep,payload,status,edited FROM items"):
+            current[str(ep)] = state
+            if edited:
+                edits[str(ep)] = json.loads(raw)
+        if not edits and all(states.get(k, "pending") == v for k, v in current.items()):
+            return None
+        return {"source": signature, "revision": rev, "episodes": edits, "states": current}
 
 
 class ReviewStore:
@@ -99,9 +154,11 @@ class ReviewStore:
     def _value(self, ep: int, edits: EpisodeEdits, status: str) -> str:
         return json.dumps([edits.json(), status], ensure_ascii=False)
 
-    def write(self, ep: int, payload: dict, status: str | None = None) -> None:
+    def write(self, ep: int, payload: dict, status: str | None = None, *, manager: bool = False) -> None:
         now = parse_edits(payload, self.lengths[ep])
         old = self.current(ep)
+        if now.corrections != old.corrections and not manager:
+            raise ValueError("修改原有标签需要验证负责人密码。")
         current = self.states[ep]
         if status is None:
             status = "pending" if current == "done" and old != now else current
@@ -120,8 +177,8 @@ class ReviewStore:
     def _write(self, ep: int, edits: EpisodeEdits, status: str) -> tuple[int, int, int]:
         counts = (
             sum(x.length for x in edits.cuts),
-            len(edits.labels) + bool(edits.task),
-            int(bool(edits.task or edits.cuts or edits.labels)),
+            len(edits.labels) + bool(edits.task) + len(edits.corrections),
+            int(bool(edits.task or edits.cuts or edits.labels or edits.corrections)),
         )
         self.db.execute(
             "INSERT OR REPLACE INTO items VALUES(?,?,?,?,?,?)",
@@ -150,10 +207,19 @@ class ReviewStore:
     def can_move(self, ep: int, redo: bool) -> bool:
         return self._entry(ep, redo) is not None
 
-    def move(self, ep: int, redo: bool) -> None:
+    def protected_move(self, ep: int, redo: bool) -> bool:
+        entry = self._entry(ep, redo)
+        if not entry:
+            return False
+        payload, _ = json.loads(entry[1])
+        return parse_edits(payload, self.lengths[ep]).corrections != self.current(ep).corrections
+
+    def move(self, ep: int, redo: bool, *, manager: bool = False) -> None:
         entry = self._entry(ep, redo)
         if entry is None:
             return
+        if not manager and self.protected_move(ep, redo):
+            raise ValueError("撤销或重做负责人纠错需要验证管理密码。")
         payload, status = json.loads(entry[1])
         edits = parse_edits(payload, self.lengths[ep])
         with self.db:

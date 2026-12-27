@@ -8,7 +8,7 @@ from threading import Event
 
 import numpy as np
 
-from .edits import EpisodeEdits, Span
+from .edits import EpisodeEdits, Span, corrected_rows, parse_edits
 from .media import read_frames
 from .source import SourceDataset
 
@@ -28,12 +28,48 @@ def runs(mask: np.ndarray, minimum: int = 1) -> list[list[int]]:
 
 def gaps(length: int, existing: list[dict], edits: EpisodeEdits) -> list[list[int]]:
     missing = np.ones(length, dtype=bool)
-    for label in existing:
-        if label["kind"] == "subtask":
+    for label in corrected_rows(existing, edits.corrections):
+        if label["kind"] == "subtask" and ("text" not in label or (label["text"] or "").strip()):
             missing[label["start"] : label["end"]] = False
     for span in (*edits.cuts, *(label.span for label in edits.labels if label.kind == "subtask")):
         missing[span.start : span.end] = False
     return runs(missing)
+
+
+def index_subtasks(
+    source: SourceDataset, stop: Event, progress: Callable[[float, str], None]
+) -> dict[int, list[dict]]:
+    """Read only source labels. Draft changes can then be applied without a rescan."""
+    source.verify_unchanged()
+    index = {}
+    total = len(source.episodes)
+    for n, i in enumerate(source.episodes, 1):
+        if stop.is_set():
+            raise InterruptedError("已停止子任务检查")
+        index[i] = source.subtasks(i)
+        if n % max(1, total // 100) == 0 or n == total:
+            progress(n / total, f"正在检查子任务  {n}/{total}")
+    source.verify_unchanged()
+    return index
+
+
+def missing_subtasks(
+    source: SourceDataset, index: dict[int, list[dict]], snapshot: dict
+) -> dict[int, list[list[int]]]:
+    """Compute uncovered intervals of kept frames, including wholly unlabelled episodes."""
+    if snapshot.get("source") != source.signature:
+        raise ValueError("子任务检查与当前数据集不匹配。")
+    missing = {}
+    for i, episode in source.episodes.items():
+        edits = parse_edits(snapshot["episodes"].get(str(i), {}), episode.length)
+        spans = gaps(episode.length, index[i], edits)
+        if spans:
+            missing[i] = spans
+    return missing
+
+
+def gap_count(missing: dict[int, list[list[int]]]) -> int:
+    return sum(b - a for spans in missing.values() for a, b in spans)
 
 
 def _video_check(source: SourceDataset, index: int, key: str, stop: Event) -> dict:

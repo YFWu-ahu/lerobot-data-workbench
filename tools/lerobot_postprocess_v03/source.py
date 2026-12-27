@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from bisect import bisect_left
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -14,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .edits import EVENTS, PERSISTENT, persistent_timeline
+from .edits import EVENTS, PERSISTENT, subtask_runs
 
 
 @dataclass(frozen=True)
@@ -187,6 +186,14 @@ class SourceDataset:
         if self._fingerprint() != self.signature:
             raise ValueError("源数据在打开后发生变化，请重新载入数据集再导出。")
 
+    @property
+    def legacy_subtasks(self) -> bool:
+        """Older exports could synthesize task text without recording its origin."""
+        return bool(
+            self.provenance.get("legacy_subtasks")
+            or (self.provenance.get("lineage") and not self.provenance.get("subtask_encoding"))
+        )
+
     @lru_cache(maxsize=8)
     def table(self, index: int) -> pa.Table:
         episode = self.episodes[index]
@@ -201,6 +208,32 @@ class SourceDataset:
             raise ValueError(f"episode {index} 的时间戳未与 {self.fps} FPS 帧网格对齐。")
         return table
 
+    def subtasks(self, index: int, table: pa.Table | None = None) -> list[dict]:
+        """Read only language and frame metadata when scanning for gaps."""
+        if table is None:
+            if PERSISTENT not in self.features:
+                return []
+            episode = self.episodes[index]
+            table = pq.read_table(
+                episode.data_path,
+                columns=["frame_index", "timestamp", PERSISTENT],
+                filters=[("episode_index", "=", index)],
+            )
+            if len(table) != episode.length or not np.array_equal(
+                table["frame_index"].to_numpy(), np.arange(episode.length)
+            ):
+                raise ValueError(f"Episode {index} 的数据帧不连续，无法核对子任务。")
+            if not np.allclose(
+                table["timestamp"].to_numpy(), np.arange(episode.length) / self.fps, rtol=0, atol=2e-5
+            ):
+                raise ValueError(f"Episode {index} 的时间戳异常，无法核对子任务。")
+        if PERSISTENT not in table.column_names:
+            return []
+        return [
+            {**interval.json(), "text": atom["content"], "kind": "subtask"}
+            for interval, atom in subtask_runs(table[PERSISTENT].to_pylist(), table["timestamp"].to_pylist())
+        ]
+
     def existing_labels(self, index: int) -> list[dict]:
         table = self.table(index)
         labels = [
@@ -208,17 +241,7 @@ class SourceDataset:
             for row in self.review_labels
             if row["episode"] == index
         ]
-        timestamps = table["timestamp"].to_pylist()
-        if PERSISTENT in table.column_names:
-            subtasks = [
-                row
-                for row in persistent_timeline(table[PERSISTENT].to_pylist())
-                if row.get("style") == "subtask"
-            ]
-            starts = [bisect_left(timestamps, row["timestamp"]) for row in subtasks]
-            for row, start, end in zip(subtasks, starts, starts[1:] + [len(table)]):
-                if start < end:
-                    labels.append(dict(start=start, end=end, text=row.get("content") or "", kind="subtask"))
+        labels.extend(self.subtasks(index, table))
         if EVENTS in table.column_names:
             for frame, rows in enumerate(table[EVENTS].to_pylist()):
                 for row in rows or ():
@@ -229,6 +252,11 @@ class SourceDataset:
                             text=row.get("content") or row.get("style") or "语言事件",
                             kind="event",
                             style=row.get("style"),
+                            **(
+                                {"structured": True}
+                                if row.get("tool_calls") or not row.get("content")
+                                else {}
+                            ),
                         )
                     )
         return sorted(labels, key=lambda label: (label["start"], label["end"]))

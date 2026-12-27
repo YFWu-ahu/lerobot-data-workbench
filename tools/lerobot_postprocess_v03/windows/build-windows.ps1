@@ -22,8 +22,8 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 }
 New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
 $output = (Resolve-Path -LiteralPath $OutputRoot).Path
-$bundle = Join-Path $output 'LeRobotPostprocess-v0.3'
-$archive = Join-Path $output 'LeRobotPostprocess-v0.3-Windows-x64.zip'
+$bundle = Join-Path $output 'LeRobotPostprocess-v0.3.2'
+$archive = Join-Path $output 'LeRobotPostprocess-v0.3.2-Windows-x64.zip'
 if ((Test-Path -LiteralPath $bundle) -or (Test-Path -LiteralPath $archive)) {
     throw 'Choose a fresh output directory to preserve the existing release.'
 }
@@ -54,7 +54,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Installing the runtime dependencies failed.' }
 $app = Join-Path $runtime 'app/tools/lerobot_postprocess_v03'
 $desktop = Join-Path $app 'desktop'
 New-Item -ItemType Directory -Path $desktop -Force | Out-Null
-foreach ($file in '__init__.py', 'edits.py', 'export.py', 'lineage.py', 'media.py', 'partition.py', 'source.py', 'quality.py', 'returns.py', 'review.py') {
+foreach ($file in '__init__.py', 'edits.py', 'export.py', 'lineage.py', 'media.py', 'partition.py', 'source.py', 'quality.py', 'returns.py', 'review.py', 'manager.py') {
     Copy-Item -LiteralPath (Join-Path $tool $file) -Destination $app
 }
 Get-ChildItem -LiteralPath (Join-Path $tool 'desktop') -File | Where-Object { $_.Extension -in '.py','.svg','.qss' } | Copy-Item -Destination $desktop

@@ -35,7 +35,8 @@ QCheckBox::indicator { border:1px solid #677f99; border-radius:4px; background:#
 QCheckBox::indicator:checked { background:#65e5c5; border-color:#65e5c5; image:url(icons:tick.svg); }
 QComboBox QAbstractItemView { background:#1a2635; selection-background-color:#24504f; outline:none; padding:4px; }
 QComboBox:focus,QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus { border-color:#5edfc3; }
-QListWidget,QTableWidget,QPlainTextEdit {
+QPushButton#coverage { min-height:18px; font-size:12px; padding:2px 6px; border-radius:5px; }
+QListWidget,QTableWidget,QTableView,QPlainTextEdit {
     background:#121a25; border:1px solid #253343; border-radius:5px;
     selection-background-color:#1d4746; selection-color:#afffe9;
     outline:none; alternate-background-color:#192432; gridline-color:#263243;
